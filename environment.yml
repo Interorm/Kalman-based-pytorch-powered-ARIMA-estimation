@@ -1,0 +1,19 @@
+name: Kalman_py
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pytorch
+  - pymc
+  - jupyter
+  - ipykernel
+  - pandas
+  - numpy
+  - tqdm
+  - scikit-learn
+  - statsmodels
+  - scipy
+  - matplotlib
+  - seaborn
+prefix: C:\Users\karli\anaconda3\envs\Kalman_py
