@@ -52,7 +52,7 @@ def initialize_state_var(F:torch.Tensor, S:torch.Tensor):          #Claude
 
 
 def predict_state(alpha:torch.Tensor, F:torch.Tensor): 
-    return F.matmul(alpha.unsqueeze(-1)).squeeze(-1)
+    return (F @ alpha.unsqueeze(-1)).squeeze(-1)
 
 def predict_state_var(P:torch.Tensor, F:torch.Tensor, S:torch.Tensor): 
     return F.matmul(P).matmul(F.transpose(dim0=-2, dim1=-1)) + S
@@ -80,7 +80,7 @@ def Kalman_Step(y_new:torch.Tensor, state:torch.Tensor, state_var:torch.Tensor,
     state_post = state_pred + kalman_gain * innovation.unsqueeze(-1)
     
     state_var_adjustment = torch.eye(R, device=state_var.device).unsqueeze(0).expand(N, R, R) - kalman_gain.unsqueeze(-1).matmul(Z.unsqueeze(1))
-    state_var_post = state_var_adjustment.matmul(state_var_pred)
+    state_var_post = state_var_adjustment @ state_var_pred
     
 
     return state_post, state_var_post, partial_log_likelihood
@@ -136,7 +136,7 @@ def Kalman_MLE(data:torch.Tensor, phi:torch.Tensor, theta:torch.Tensor, sigma:to
 
 
 
-def Kalman_Gradient(data:torch.Tensor, phi:torch.Tensor, theta:torch.Tensor, sigma:torch.Tensor, 
+def Kalman_Gradient_Numeric(data:torch.Tensor, phi:torch.Tensor, theta:torch.Tensor, sigma:torch.Tensor, 
                     h=1e-4, normalize:bool=False, 
                     calculate_likelihood:bool=True, tanh_reparam:bool=False,
                     force_cpu:bool=False): 
@@ -185,6 +185,39 @@ def Kalman_Gradient(data:torch.Tensor, phi:torch.Tensor, theta:torch.Tensor, sig
 
 
 
+def Kalman_Gradient(data:torch.Tensor, phi:torch.Tensor, theta:torch.Tensor, sigma:torch.Tensor, 
+                    h=1e-4, normalize:bool=False, 
+                    calculate_likelihood:bool=True, tanh_reparam:bool=False,
+                    force_cpu:bool=False): 
+
+    if force_cpu: CUDA = torch.device('cpu')
+    else: CUDA = torch.device('cuda' if torch.cuda.is_available() else 'cpu')     
+
+    T = data.shape[0]
+    N, P = phi.shape
+    Q = theta.shape[1]
+
+
+    phi = phi.requires_grad_()
+    theta = theta.requires_grad_()
+    sigma = sigma.requires_grad_()
+
+
+    loglikelihood = Kalman_MLE(data, phi, theta, sigma, 
+                                   tanh_reparam=tanh_reparam, force_cpu=force_cpu)
+    
+
+    gradient = torch.autograd.grad(loglikelihood, [phi, theta, sigma], grad_outputs=torch.ones_like(loglikelihood))
+    gradient = torch.concat([gradient[0], gradient[1], gradient[2].unsqueeze(1)], dim=1)
+
+    if normalize: gradient = gradient / gradient.square().sum(dim=1).sqrt().clamp(1e-8).unsqueeze(-1)
+
+
+    if calculate_likelihood: return loglikelihood, gradient
+    else: return gradient
+
+
+
 
 def ARMA_KalmanDFP(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.Tensor, init_sigma:float,
                    CHAINS:int, STEPS:int, optim_range:tuple, inital_pertubation:float, tanh_reparam:bool=True,
@@ -193,6 +226,7 @@ def ARMA_KalmanDFP(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.Te
     if force_cpu: CUDA = torch.device('cpu')
     else: CUDA = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     
+    T = data.shape[0]
     P = init_phi.shape[0]
     Q = init_theta.shape[0]
     D = P + Q + 1
@@ -224,6 +258,7 @@ def ARMA_KalmanDFP(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.Te
 
         gradients = Kalman_Gradient(data, params[:, :P], params[:, P:-1], params[:, -1], 
                                     calculate_likelihood=False, tanh_reparam=tanh_reparam, normalize=False, force_cpu=force_cpu)
+        gradients = gradients / T
 
         params_possible = params[:, None, :] + optim_values[None, :, None] * gradients[:, None, :]
         params_possible = params_possible.reshape(CHAINS * OPT_SIZE, D)
@@ -233,7 +268,7 @@ def ARMA_KalmanDFP(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.Te
                                              tanh_reparam=tanh_reparam, force_cpu=force_cpu)
         likelihood_gradientstep = likelihood_gradientstep.reshape(CHAINS, OPT_SIZE)
 
-        gradientstep_analysis = likelihood_gradientstep.max(dim=1)
+        gradientstep_analysis = torch.where(torch.isnan(likelihood_gradientstep), -1e10, likelihood_gradientstep).max(dim=1)
 
 
         sample_likelihood[:, step] = gradientstep_analysis.values.cpu()
