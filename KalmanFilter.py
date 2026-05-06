@@ -213,8 +213,12 @@ def Kalman_Gradient(data:torch.Tensor, phi:torch.Tensor, theta:torch.Tensor, sig
     if normalize: gradient = gradient / gradient.square().sum(dim=1).sqrt().clamp(1e-8).unsqueeze(-1)
 
 
-    if calculate_likelihood: return loglikelihood, gradient
-    else: return gradient
+    phi = phi.detach()
+    theta = theta.detach()
+    sigma = sigma.detach()
+
+    if calculate_likelihood: return loglikelihood.detach(), gradient.detach()
+    else: return gradient.detach()
 
 
 
