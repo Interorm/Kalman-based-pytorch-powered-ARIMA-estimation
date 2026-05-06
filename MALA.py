@@ -196,11 +196,197 @@ def render_diagnostics_KalmanMALA(diag, sample_phi:torch.Tensor, sample_theta:to
 
 
 
+def calculate_posterior_logdensity(log_likelihood:torch.Tensor, tau:torch.Tensor, sigma:torch.Tensor,
+                                   tau_prior:tuple, sigma_prior:tuple, tanh_reparam:bool=True):
+    
+    if tanh_reparam: 
+        # The Constant Term -log(sigma*sqrt(2pi)) is omitted as it cancels either in calculating the gradient or the acceptance ratio
+        log_prior_tau = -0.5 * (tau.tanh() - tau_prior[0]).square().sum(dim=1) / (tau_prior[1]**2)
+        log_jacobian_tau = torch.log1p(-tau.tanh().square()).sum(dim=1)
+        
+        log_prior_sigma = -0.5 * (sigma.exp() - sigma_prior[0]).square() / (sigma_prior[1]**2)
+        log_jacobian_sigma = sigma
+
+        return log_likelihood  + log_prior_tau + log_jacobian_tau + log_prior_sigma + log_jacobian_sigma
+    
+    else:
+        log_prior_tau = -0.5 * (tau - tau_prior[0]).square().sum(dim=1) / (tau_prior[1]**2)
+        log_prior_sigma = -0.5 * (sigma - sigma_prior[0]).square() / (sigma_prior[1]**2)
+
+        return log_likelihood  + log_prior_tau + log_prior_sigma
+    
+    
+
+def MALA_step_tau_seperate(data:torch.Tensor, tau:torch.Tensor, sigma:torch.Tensor,
+                           mu_tau:torch.Tensor, likelihood:torch.Tensor, posterior:torch.Tensor,
+
+                           proposal_sigma, phi_theta_prior:tuple, sigma_prior:tuple,
+                           CHAINS:int, P:int, Q:int, CUDA:torch.device,
+                           tanh_reparam:bool=True):
+    
+    acceptance_tau = torch.zeros(CHAINS, P+Q)
+
+    for j in range(P+Q):
+
+        #Propose new tau_j
+        tau_new = tau.clone()
+        tau_new[:, j] = dist.Normal(mu_tau[:, j], proposal_sigma).sample()
+        tau_new = tau_new.requires_grad_()
+
+        #Calculate Likelihood and Posterior for expanded Parameter Tensor
+        likelihood_new = Kalman_MLE(data, tau_new[:, :P], tau_new[:, P:], sigma, tanh_reparam=tanh_reparam)
+        posterior_new = calculate_posterior_logdensity(likelihood_new, tau_new, sigma,
+                                                       phi_theta_prior, sigma_prior)
 
 
-def ARMA_KalmanMALA(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.Tensor, init_sigma:torch.float32,
+        #Calculate mu_tau_j for next iteration
+        gradient_new = torch.autograd.grad(posterior_new, tau_new, grad_outputs=torch.ones_like(posterior_new))[0]
+
+        mu_tau_new = mu_tau[:, j].clone()
+        mu_tau_new = tau_new[:, j] + 0.5 * proposal_sigma**2 * gradient_new[:, j].detach()
+
+
+        #MALA step
+        #Calculate if it were to accept or reject new sample
+        logaccept_likelihood = posterior_new - posterior
+        logaccept_transition = ((tau_new[:, j] - mu_tau[:, j]).square() - (tau[:, j] - mu_tau_new).square()) / (2 * proposal_sigma**2)
+
+        log_accept = logaccept_likelihood + logaccept_transition
+        if not tanh_reparam: log_accept = torch.where(log_accept.isnan(), -torch.inf, log_accept)
+
+        acceptance_mask = torch.rand((CHAINS,), device=CUDA).log() <= log_accept
+        acceptance_tau[:, j] = acceptance_mask.float().detach().cpu()
+
+
+        #Apply Acceptance criteria
+        tau[:, j] = torch.where(acceptance_mask, tau_new[:, j], tau[:, j]).detach()
+        mu_tau[:, j] = torch.where(acceptance_mask, mu_tau_new, mu_tau[:, j]).detach()
+
+        likelihood = torch.where(acceptance_mask, likelihood_new, likelihood).detach()
+        posterior = torch.where(acceptance_mask, posterior_new, posterior).detach()
+
+
+    return tau, mu_tau, acceptance_tau.mean(dim=1), likelihood, posterior
+
+
+def MALA_step_tau(data:torch.Tensor, tau:torch.Tensor, sigma:torch.Tensor, 
+                  mu_tau:torch.Tensor, likelihood:torch.Tensor, posterior:torch.Tensor,
+                  
+                  proposal_sigma, phi_theta_prior:tuple, sigma_prior:tuple,
+                  CHAINS:int, P:int, Q:int, CUDA:torch.device,
+                  tanh_reparam:bool=True):
+    
+    #Propose new tau
+    tau_new = dist.Normal(mu_tau, proposal_sigma).sample().requires_grad_()
+
+
+    #Calculate Likelihood and Posterior for expanded Parameter Tensor
+    likelihood_new = Kalman_MLE(data, tau_new[:, :P], tau_new[:, P:], sigma, tanh_reparam=tanh_reparam)
+    posterior_new = calculate_posterior_logdensity(likelihood_new, tau_new, sigma,
+                                                   phi_theta_prior, sigma_prior)
+    
+    #Calculate mu_tau for the next iteration and transition likelihood
+    gradient_new = torch.autograd.grad(posterior_new, tau_new, grad_outputs=torch.ones_like(posterior_new))[0]
+    mu_tau_new = tau_new + 0.5 * proposal_sigma**2 * gradient_new
+
+    #MALA step
+    #Calculate if it were to accept or reject new sample
+    logaccept_likelihood = posterior_new - posterior
+    logaccept_transition = ( (tau_new - mu_tau).square().sum(dim=1) - (tau - mu_tau_new).square().sum(dim=1) ) / (2 * proposal_sigma**2)
+
+    log_accept = logaccept_likelihood + logaccept_transition 
+    if not tanh_reparam: log_accept = torch.where(log_accept.isnan(), -torch.inf, log_accept)
+
+    acceptance_mask = torch.rand((CHAINS,), device=CUDA).log() <= log_accept
+    acceptance_tau = acceptance_mask.float().detach().cpu()
+
+    #Apply Acceptance criteria
+    tau = torch.where(acceptance_mask.unsqueeze(-1).expand_as(tau), tau_new, tau).detach()
+    mu_tau = torch.where(acceptance_mask.unsqueeze(-1).expand_as(mu_tau), mu_tau_new, mu_tau).detach()
+    
+    likelihood = torch.where(acceptance_mask, likelihood_new, likelihood).detach()
+    posterior = torch.where(acceptance_mask, posterior_new, posterior).detach()
+
+
+    return tau, mu_tau, acceptance_tau, likelihood, posterior
+
+
+def MALA_step_sigma(data:torch.Tensor, tau:torch.Tensor, sigma:torch.Tensor, 
+                    mu_sigma:torch.Tensor, likelihood:torch.Tensor, posterior:torch.Tensor,
+                  
+                    proposal_sigma, phi_theta_prior:tuple, sigma_prior:tuple,
+                    CHAINS:int, P:int, Q:int, CUDA:torch.device,
+                    tanh_reparam:bool=True):
+    
+    #Propose new tau
+    sigma_new = dist.Normal(mu_sigma, proposal_sigma).sample().requires_grad_()
+
+
+    #Calculate Likelihood and Posterior for expanded Parameter Tensor
+    likelihood_new = Kalman_MLE(data, tau[:, :P], tau[:, P:], sigma_new, tanh_reparam=tanh_reparam)
+    posterior_new = calculate_posterior_logdensity(likelihood_new, tau, sigma_new,
+                                                   phi_theta_prior, sigma_prior)
+    
+    #Calculate mu_tau for the next iteration and transition likelihood
+    gradient_new = torch.autograd.grad(posterior_new, sigma_new, grad_outputs=torch.ones_like(posterior_new))[0]
+    mu_sigma_new = sigma_new + 0.5 * proposal_sigma**2 * gradient_new
+
+
+    #MALA step
+    #Calculate if it were to accept or reject new sample
+    logaccept_likelihood = posterior_new - posterior
+    logaccept_transition = ( (sigma_new - mu_sigma).square() - (sigma - mu_sigma_new).square() ) / (2 * proposal_sigma**2)
+        
+    log_accept = logaccept_likelihood + logaccept_transition 
+    if not tanh_reparam: log_accept = torch.where(log_accept.isnan(), -torch.inf, log_accept)
+        
+    acceptance_mask = torch.rand((CHAINS,), device=CUDA).log() <= log_accept
+    acceptance_sigma = acceptance_mask.float().detach().cpu()
+
+    #Apply Acceptance criteria
+    sigma = torch.where(acceptance_mask, sigma_new, sigma).detach()
+    mu_sigma = torch.where(acceptance_mask, mu_sigma_new, mu_sigma).detach()
+    
+    likelihood = torch.where(acceptance_mask, likelihood_new, likelihood).detach()
+    posterior = torch.where(acceptance_mask, posterior_new, posterior).detach()
+
+
+    return sigma, mu_sigma, acceptance_sigma, likelihood, posterior
+
+
+def MALA_step(data:torch.Tensor, tau:torch.Tensor, sigma:torch.Tensor, 
+              mu_tau:torch.Tensor, mu_sigma:torch.Tensor, likelihood:torch.Tensor, posterior:torch.Tensor,
+                  
+              proposal_sigma, phi_theta_prior:tuple, sigma_prior:tuple,
+              CHAINS:int, P:int, Q:int, CUDA:torch.device,
+              tanh_reparam:bool=True, joint_sampling:bool=True):
+    
+
+    if joint_sampling:
+        tau, mu_tau, acceptance_tau, likelihood, posterior = \
+            MALA_step_tau(data, tau, sigma, mu_tau, likelihood, posterior, 
+                          proposal_sigma, phi_theta_prior, sigma_prior,
+                          CHAINS, P, Q, CUDA, tanh_reparam)
+    else:
+        tau, mu_tau, acceptance_tau, likelihood, posterior = \
+            MALA_step_tau_seperate(data, tau, sigma, mu_tau, likelihood, posterior, 
+                                   proposal_sigma, phi_theta_prior, sigma_prior,
+                                   CHAINS, P, Q, CUDA, tanh_reparam)
+        
+
+    sigma, mu_sigma, acceptance_sigma, likelihood, posterior =\
+        MALA_step_sigma(data, tau, sigma, mu_sigma, likelihood, posterior,
+                        proposal_sigma, phi_theta_prior, sigma_prior,
+                        CHAINS, P, Q, CUDA, tanh_reparam)
+    
+    
+    return tau, sigma, mu_tau, mu_sigma, acceptance_tau, acceptance_sigma, likelihood, posterior
+
+
+
+def ARMA_KalmanMALA(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.Tensor, init_sigma,
                    CHAINS:int, STEPS:int, BURNIN:int, 
-                   proposal_sigma:torch.float32, phi_theta_prior:tuple, sigma_prior:tuple,
+                   proposal_sigma, phi_theta_prior:tuple, sigma_prior:tuple,
                    adaptive_burnin:bool=False, tanh_reparam:bool=True, joint_sampling:bool=True,         #Adaptive Burnin and Joint Sampling False not implemented
                    visualization:bool=True, checkpoint_perc:float=0.1, force_cpu:bool=False):
     
@@ -224,7 +410,7 @@ def ARMA_KalmanMALA(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.T
 
     phi = init_phi.unsqueeze(0).expand(CHAINS, P).to(CUDA)
     theta = init_theta.unsqueeze(0).expand(CHAINS, Q).to(CUDA)
-    sigma = torch.full((CHAINS,), init_sigma, dtype=torch.float32, device=CUDA)
+    sigma = torch.full((CHAINS,), init_sigma, device=CUDA)
 
     tau = torch.cat([phi, theta], dim=1)
 
@@ -233,85 +419,38 @@ def ARMA_KalmanMALA(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.T
         sigma = sigma.log()
 
 
-    phi_theta_prior_mu = torch.full((CHAINS, P+Q), phi_theta_prior[0], device=CUDA)
-    sigma_prior_mu = torch.full((CHAINS,), sigma_prior[0], device=CUDA)
+    #proposal_sigma = proposal_sigma / np.sqrt(T)
+
+    tau = tau.requires_grad_()
+    sigma = sigma.requires_grad_()
+
+    likelihood = Kalman_MLE(data, tau[:, :P], tau[:, P:], sigma, tanh_reparam=tanh_reparam)
+    posterior = calculate_posterior_logdensity(likelihood, tau, sigma,
+                                                phi_theta_prior, sigma_prior)
+
+    gradient = torch.autograd.grad(posterior, [tau, sigma], grad_outputs=torch.ones_like(posterior))
+    mu_tau = tau + 0.5 * proposal_sigma**2 * gradient[0]
+    mu_sigma = sigma + 0.5 * proposal_sigma**2 * gradient[1]
 
 
-    likelihood, gradient = Kalman_Gradient(data, tau[:, :P], tau[:, P:], sigma, tanh_reparam=tanh_reparam, normalize=False)
-    mu_tau = tau + 0.5 * proposal_sigma**2 * gradient[:, :-1]
-    mu_sigma = sigma + 0.5 * proposal_sigma**2 * gradient[:, -1]
-
-    for _ in tqdm.tqdm(range(BURNIN), total=BURNIN, desc='Burnin...', leave=False):
-
-
-        # MALA step for theta, phi
-
-        tau_new = dist.Normal(mu_tau, proposal_sigma).sample()
+    tau = tau.detach()
+    sigma = sigma.detach()
+    likelihood = likelihood.detach()
+    posterior = posterior.detach()
+    mu_tau = mu_tau.detach()
+    mu_sigma = mu_sigma.detach()
 
 
-        tau_expanded = tau_new.unsqueeze(1) + torch.cat([torch.eye(P+Q, device=CUDA),-torch.eye(P+Q, device=CUDA)],dim=0) * 1e-4
-        tau_expanded = torch.cat([tau_expanded, tau_new.unsqueeze(1)], dim=1).reshape(-1, P+Q)
-        sigma_expanded = sigma.unsqueeze(1).expand(CHAINS, 2*(P+Q)+1).reshape(-1)
+    burnin_steps = tqdm.tqdm(range(0, BURNIN), desc="Adaptive Burnin",  position=0, leave=False)
+    for _ in burnin_steps:
+
+        tau, sigma, mu_tau, mu_sigma, acceptance_tau, acceptance_sigma, likelihood, posterior = \
+            MALA_step(data, tau, sigma, mu_tau, mu_sigma, likelihood, posterior,
+                      proposal_sigma, phi_theta_prior, sigma_prior, 
+                      CHAINS, P, Q, CUDA, tanh_reparam, joint_sampling)
         
-        likelihood_new = Kalman_MLE(data, tau_expanded[:, :P], tau_expanded[:, P:], sigma_expanded, tanh_reparam=tanh_reparam)
-        likelihood_new = likelihood_new.reshape(CHAINS, -1)
-
-        gradient_new = (likelihood_new[:, :P+Q] - likelihood_new[:, P+Q:-1]) / (2 * 1e-4 * T)
-        mu_tau_new = tau_new + 0.5 * proposal_sigma**2 * gradient_new
-
-
-        logaccept_likelihood = likelihood_new[:, -1] - likelihood
-        
-        logaccept_transition = ( (tau_new - mu_tau).square().sum(dim=1) - (tau - mu_tau_new).square().sum(dim=1) ) / (2 * proposal_sigma**2)
-        
-        logaccept_prior = ( (tau - phi_theta_prior_mu).square().sum(dim=1) - (tau_new - phi_theta_prior_mu).square().sum(dim=1) ) / (2 * phi_theta_prior[1]**2)
-        
-        log_accept = logaccept_likelihood + logaccept_transition + logaccept_prior
-        if not tanh_reparam: log_accept = torch.where(log_accept.isnan(), -torch.inf, log_accept)
-
-        acceptance_mask = torch.rand((CHAINS,), device=CUDA).log() <= log_accept
-
-
-        tau = torch.where(acceptance_mask.unsqueeze(-1).expand_as(tau), tau_new, tau)
-
-        likelihood = torch.where(acceptance_mask, likelihood_new[:, -1], likelihood)
-
-        mu_tau = torch.where(acceptance_mask.unsqueeze(-1).expand_as(mu_tau), mu_tau_new, mu_tau)
-
-
-
-        # MALA step for sigma
-
-        sigma_new = dist.Normal(mu_sigma, proposal_sigma).sample()
-
-
-        sigma_expanded = (sigma_new.unsqueeze(1) + torch.tensor([0, 1e-4, -1e-4], device=CUDA).unsqueeze(0)).reshape(-1)
-        tau_expanded = tau.unsqueeze(1).expand(CHAINS, 3, P+Q).reshape(CHAINS * 3, P+Q)
-
-        likelihood_new = Kalman_MLE(data, tau_expanded[:, :P], tau_expanded[:, P:], sigma_expanded, tanh_reparam=tanh_reparam)
-        likelihood_new = likelihood_new.reshape(CHAINS, 3)
-        
-        gradient_new = (likelihood_new[:, 1] - likelihood_new[:, 2]) / (2 * 1e-4 * T)
-        mu_sigma_new = sigma_new + 0.5 * proposal_sigma**2 * gradient_new
-
-
-        logaccept_likelihood = likelihood_new[:, 0] - likelihood
-
-        logaccept_transition = ( (sigma_new - mu_sigma).square() - (sigma - mu_sigma_new).square() ) / (2 * proposal_sigma**2)
-
-        logaccept_prior = ( (sigma - sigma_prior_mu).square() - (sigma_new - sigma_prior_mu).square() ) / (2 * sigma_prior[1]**2)
-        
-        log_accept = logaccept_likelihood + logaccept_transition + logaccept_prior
-        if not tanh_reparam: log_accept = torch.where(log_accept.isnan(), -torch.inf, log_accept)
-        
-        acceptance_mask = torch.rand((CHAINS,), device=CUDA).log() <= log_accept
-
-
-        sigma = torch.where(acceptance_mask, sigma_new, sigma)
-
-        likelihood = torch.where(acceptance_mask, likelihood_new[:, 0], likelihood)
-
-        mu_sigma = torch.where(acceptance_mask, mu_sigma_new, mu_sigma)
+        if adaptive_burnin and burnin_steps >= burnin_steps//2:
+            True
 
 
 
@@ -319,86 +458,20 @@ def ARMA_KalmanMALA(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.T
         diag = {"accept_tau": [],      
                 "accept_sigma": [],    
                 "step_times": []}
-    progress_steps = tqdm.tqdm(range(STEPS), total=STEPS, desc='Running MALA Algorithm...', leave=True)
-
+        
+    progress_steps = tqdm.tqdm(range(STEPS), total=STEPS, desc='Running MALA Algorithm...', position=0, leave=True)
     for step in progress_steps:
 
         t_start = time.perf_counter()
 
-        # MALA step for theta, phi
 
-        tau_new = dist.Normal(mu_tau, proposal_sigma).sample()
-
-
-        tau_expanded = tau_new.unsqueeze(1) + torch.cat([torch.eye(P+Q, device=CUDA),-torch.eye(P+Q, device=CUDA)],dim=0) * 1e-4
-        tau_expanded = torch.cat([tau_expanded, tau_new.unsqueeze(1)], dim=1).reshape(-1, P+Q)
-        sigma_expanded = sigma.unsqueeze(1).expand(CHAINS, 2*(P+Q)+1).reshape(-1)
-        
-        likelihood_new = Kalman_MLE(data, tau_expanded[:, :P], tau_expanded[:, P:], sigma_expanded, tanh_reparam=tanh_reparam)
-        likelihood_new = likelihood_new.reshape(CHAINS, -1)
-
-        gradient_new = (likelihood_new[:, :P+Q] - likelihood_new[:, P+Q:-1]) / (2 * 1e-4 * T)
-        mu_tau_new = tau_new + 0.5 * proposal_sigma**2 * gradient_new
-
-
-        logaccept_likelihood = likelihood_new[:, -1] - likelihood
-        
-        logaccept_transition = ( (tau_new - mu_tau).square().sum(dim=1) - (tau - mu_tau_new).square().sum(dim=1) ) / (2 * proposal_sigma**2)
-        
-        logaccept_prior = ( (tau - phi_theta_prior_mu).square().sum(dim=1) - (tau_new - phi_theta_prior_mu).square().sum(dim=1) ) / (2 * phi_theta_prior[1]**2)
-        
-        log_accept = logaccept_likelihood + logaccept_transition + logaccept_prior
-        if not tanh_reparam: log_accept = torch.where(log_accept.isnan(), -torch.inf, log_accept)
-
-        acceptance_mask = torch.rand((CHAINS,), device=CUDA).log() <= log_accept
-        if visualization: diag['accept_tau'].append(acceptance_mask.float().cpu())
-
-        tau = torch.where(acceptance_mask.unsqueeze(-1).expand_as(tau), tau_new, tau)
-
-        likelihood = torch.where(acceptance_mask, likelihood_new[:, -1], likelihood)
-
-        mu_tau = torch.where(acceptance_mask.unsqueeze(-1).expand_as(mu_tau), mu_tau_new, mu_tau)
-
-
-
-        # MALA step for sigma
-
-        sigma_new = dist.Normal(mu_sigma, proposal_sigma).sample()
-
-
-        sigma_expanded = (sigma_new.unsqueeze(1) + torch.tensor([0, 1e-4, -1e-4], device=CUDA).unsqueeze(0)).reshape(-1)
-        tau_expanded = tau.unsqueeze(1).expand(CHAINS, 3, P+Q).reshape(CHAINS * 3, P+Q)
-
-        likelihood_new = Kalman_MLE(data, tau_expanded[:, :P], tau_expanded[:, P:], sigma_expanded, tanh_reparam=tanh_reparam)
-        likelihood_new = likelihood_new.reshape(CHAINS, 3)
-        
-        gradient_new = (likelihood_new[:, 1] - likelihood_new[:, 2]) / (2 * 1e-4 * T)
-        mu_sigma_new = sigma_new + 0.5 * proposal_sigma**2 * gradient_new
-
-
-        logaccept_likelihood = likelihood_new[:, 0] - likelihood
-
-        logaccept_transition = ( (sigma_new - mu_sigma).square() - (sigma - mu_sigma_new).square() ) / (2 * proposal_sigma**2)
-
-        logaccept_prior = ( (sigma - sigma_prior_mu).square() - (sigma_new - sigma_prior_mu).square() ) / (2 * sigma_prior[1]**2)
-        
-        log_accept = logaccept_likelihood + logaccept_transition + logaccept_prior
-        if not tanh_reparam: log_accept = torch.where(log_accept.isnan(), -torch.inf, log_accept)
-        
-        acceptance_mask = torch.rand((CHAINS,), device=CUDA).log() <= log_accept
-        if visualization: diag['accept_sigma'].append(acceptance_mask.float().cpu())
-
-
-        sigma = torch.where(acceptance_mask, sigma_new, sigma)
-
-        likelihood = torch.where(acceptance_mask, likelihood_new[:, 0], likelihood)
-
-        mu_sigma = torch.where(acceptance_mask, mu_sigma_new, mu_sigma)
-
+        tau, sigma, mu_tau, mu_sigma, acceptance_tau, acceptance_sigma, likelihood, posterior = \
+            MALA_step(data, tau, sigma, mu_tau, mu_sigma, likelihood, posterior,
+                      proposal_sigma, phi_theta_prior, sigma_prior, 
+                      CHAINS, P, Q, CUDA, tanh_reparam, joint_sampling)
 
 
         # Save new iteration
-
         if tanh_reparam:
             sample_phi[:, step, :] = tau[:, :P].tanh().cpu()
             sample_theta[:, step, :] = tau[:, P:].tanh().cpu()
@@ -413,6 +486,8 @@ def ARMA_KalmanMALA(data:torch.Tensor, init_phi:torch.Tensor, init_theta:torch.T
 
         # Visualize
         if visualization: 
+            diag['accept_tau'].append(acceptance_tau)
+            diag['accept_sigma'].append(acceptance_sigma)
             diag['step_times'].append(time.perf_counter() - t_start)
 
             if step == STEPS - 1 or (step % int(np.floor(STEPS * checkpoint_perc)) == 0 and step > 0):

@@ -64,12 +64,12 @@ def Kalman_Step(y_new:torch.Tensor, state:torch.Tensor, state_var:torch.Tensor,
     
     N, R = state.shape
     
-    state_pred = predict_state(state, F)
-    state_var_pred = predict_state_var(state_var, F, S)
+    state_pred = (F @ state.unsqueeze(-1)).squeeze(-1)
+    state_var_pred = F @ state_var @ F.transpose(dim0=-2, dim1=-1) + S
 
 
     innovation = y_new - (Z * state_pred).sum(dim=1)
-    state_var_pred_times_Z = state_var_pred.matmul(Z.unsqueeze(-1)).squeeze(-1)
+    state_var_pred_times_Z = (state_var_pred @ Z.unsqueeze(-1)).squeeze(-1)
     innovation_var = (state_var_pred_times_Z * Z).sum(1)
 
     partial_log_likelihood = - 0.5 * (innovation_var.log() + innovation ** 2 / innovation_var)
@@ -79,7 +79,7 @@ def Kalman_Step(y_new:torch.Tensor, state:torch.Tensor, state_var:torch.Tensor,
 
     state_post = state_pred + kalman_gain * innovation.unsqueeze(-1)
     
-    state_var_adjustment = torch.eye(R, device=state_var.device).unsqueeze(0).expand(N, R, R) - kalman_gain.unsqueeze(-1).matmul(Z.unsqueeze(1))
+    state_var_adjustment = torch.eye(R, device=state_var.device).unsqueeze(0).expand(N, R, R) - kalman_gain.unsqueeze(-1) @ Z.unsqueeze(1)
     state_var_post = state_var_adjustment @ state_var_pred
     
 
