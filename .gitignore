@@ -16,3 +16,7 @@ venv/
 
 # VS Code
 .vscode/
+
+
+# MALA results; Too big, use manual transfer
+MALA_results/*
